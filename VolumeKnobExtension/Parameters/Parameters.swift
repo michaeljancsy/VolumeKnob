@@ -8,6 +8,11 @@
 import Foundation
 import AudioToolbox
 
+/// Parameter addresses — replaces the former C header VolumeKnobExtensionParameterAddresses.h.
+enum VolumeKnobExtensionParameterAddress: AUParameterAddress {
+    case gain = 0
+}
+
 let VolumeKnobExtensionParameterSpecs = ParameterTreeSpec {
     ParameterGroupSpec(identifier: "global", name: "Global") {
         ParameterSpec(

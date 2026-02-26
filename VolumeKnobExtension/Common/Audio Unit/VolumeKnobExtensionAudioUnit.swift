@@ -9,130 +9,258 @@ import AVFoundation
 
 public class VolumeKnobExtensionAudioUnit: AUAudioUnit, @unchecked Sendable
 {
-	// C++ Objects
-	var kernel = VolumeKnobExtensionDSPKernel()
-    var processHelper: AUProcessHelper?
-    var inputBus = BufferedInputBus()
+	// Rust DSP kernel (opaque pointer)
+	private var kernel: DSPKernelRef!
 
-	private var outputBus: AUAudioUnitBus?
-    private var _inputBusses: AUAudioUnitBusArray!
-    private var _outputBusses: AUAudioUnitBusArray!
+	// Audio busses
+	private var _inputBus: AUAudioUnitBus!
+	private var _outputBus: AUAudioUnitBus!
+	private var _inputBusses: AUAudioUnitBusArray!
+	private var _outputBusses: AUAudioUnitBusArray!
+
+	// Input buffer management (replaces C++ BufferedInputBus)
+	private var inputPCMBuffer: AVAudioPCMBuffer?
+	private var originalAudioBufferList: UnsafePointer<AudioBufferList>?
+	private var mutableAudioBufferList: UnsafeMutablePointer<AudioBufferList>?
+	private var _maxFrames: AUAudioFrameCount = 0
 
 	@objc override init(componentDescription: AudioComponentDescription, options: AudioComponentInstantiationOptions) throws {
+		kernel = dsp_kernel_create()
+
 		let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2)!
 		try super.init(componentDescription: componentDescription, options: options)
-		outputBus = try AUAudioUnitBus(format: format)
-        outputBus?.maximumChannelCount = 2
-        
-        // Create the input and output busses.
-        inputBus.initialize(format, 8);
 
-        // Create the input and output bus arrays.
-        _inputBusses = AUAudioUnitBusArray(audioUnit: self, busType: AUAudioUnitBusType.output, busses: [inputBus.bus!])
-        
-        // Create the input and output bus arrays.
-		_outputBusses = AUAudioUnitBusArray(audioUnit: self, busType: AUAudioUnitBusType.output, busses: [outputBus!])
-        
-        processHelper = AUProcessHelper(&kernel, &inputBus)
+		_inputBus = try AUAudioUnitBus(format: format)
+		_inputBus.maximumChannelCount = 8
+
+		_outputBus = try AUAudioUnitBus(format: format)
+		_outputBus.maximumChannelCount = 2
+
+		_inputBusses = AUAudioUnitBusArray(audioUnit: self, busType: .input, busses: [_inputBus])
+		_outputBusses = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [_outputBus])
 	}
 
-    public override var inputBusses: AUAudioUnitBusArray {
-        return _inputBusses
-    }
+	deinit {
+		if let kernel = kernel {
+			dsp_kernel_destroy(kernel)
+		}
+	}
 
-    public override var outputBusses: AUAudioUnitBusArray {
-        return _outputBusses
-    }
-    
-    public override var channelCapabilities: [NSNumber] {
-        get {
-            return [NSNumber(value: 2), NSNumber(value: 2)]
-        }
-    }
+	public override var inputBusses: AUAudioUnitBusArray {
+		return _inputBusses
+	}
 
-    public override var  maximumFramesToRender: AUAudioFrameCount {
-        get {
-            return kernel.maximumFramesToRender()
-        }
+	public override var outputBusses: AUAudioUnitBusArray {
+		return _outputBusses
+	}
 
-        set {
-            kernel.setMaximumFramesToRender(newValue)
-        }
-    }
+	public override var channelCapabilities: [NSNumber] {
+		return [NSNumber(value: 2), NSNumber(value: 2)]
+	}
 
-    public override var  shouldBypassEffect: Bool {
-        get {
-            return kernel.isBypassed()
-        }
+	public override var maximumFramesToRender: AUAudioFrameCount {
+		get { dsp_kernel_get_max_frames(kernel) }
+		set { dsp_kernel_set_max_frames(kernel, newValue) }
+	}
 
-        set {
-            kernel.setBypass(newValue)
-        }
-    }
-	
-    // MARK: - Rendering
-    public override var internalRenderBlock: AUInternalRenderBlock {
-        return processHelper!.internalRenderBlock()
-    }
+	public override var shouldBypassEffect: Bool {
+		get { dsp_kernel_is_bypassed(kernel) }
+		set { dsp_kernel_set_bypassed(kernel, newValue) }
+	}
 
-    // Allocate resources required to render.
-    // Subclassers should call the superclass implementation.
-    public override func allocateRenderResources() throws {
-        let inputChannelCount = self.inputBusses[0].format.channelCount
-        let outputChannelCount = self.outputBusses[0].format.channelCount
-		
-        if outputChannelCount != inputChannelCount {
-            setRenderResourcesAllocated(false)
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FailedInitialization), userInfo: nil)
-        }
+	// MARK: - Render Resources
 
-        inputBus.allocateRenderResources(self.maximumFramesToRender);
+	public override func allocateRenderResources() throws {
+		let inputChannelCount = inputBusses[0].format.channelCount
+		let outputChannelCount = outputBusses[0].format.channelCount
 
-		kernel.setMusicalContextBlock(self.musicalContextBlock)
-        kernel.initialize(Int32(inputChannelCount), Int32(outputChannelCount), outputBus!.format.sampleRate)
+		if outputChannelCount != inputChannelCount {
+			setRenderResourcesAllocated(false)
+			throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FailedInitialization), userInfo: nil)
+		}
 
-        processHelper?.setChannelCount(inputChannelCount, outputChannelCount)
+		// Allocate input buffer (replaces BufferedInputBus.allocateRenderResources)
+		_maxFrames = self.maximumFramesToRender
+		inputPCMBuffer = AVAudioPCMBuffer(pcmFormat: _inputBus.format, frameCapacity: _maxFrames)
+		originalAudioBufferList = inputPCMBuffer?.audioBufferList
+		mutableAudioBufferList = inputPCMBuffer?.mutableAudioBufferList
+
+		dsp_kernel_initialize(kernel, Int32(inputChannelCount), Int32(outputChannelCount), _outputBus.format.sampleRate)
 
 		try super.allocateRenderResources()
 	}
 
-    // Deallocate resources allocated in allocateRenderResourcesAndReturnError:
-    // Subclassers should call the superclass implementation.
-    public override func deallocateRenderResources() {
-        
-        // Deallocate your resources.
-        kernel.deInitialize()
-        
-        super.deallocateRenderResources()
-    }
+	public override func deallocateRenderResources() {
+		dsp_kernel_deinitialize(kernel)
+		inputPCMBuffer = nil
+		originalAudioBufferList = nil
+		mutableAudioBufferList = nil
+		super.deallocateRenderResources()
+	}
+
+	// MARK: - Rendering
+
+	public override var internalRenderBlock: AUInternalRenderBlock {
+		let kernel = self.kernel!
+		let maxFrames = self._maxFrames
+		let originalABL = self.originalAudioBufferList!
+		let mutableABL = self.mutableAudioBufferList!
+
+		return { actionFlags, timestamp, frameCount, outputBusNumber,
+				 outputData, realtimeEventListHead, pullInputBlock in
+
+			guard frameCount <= dsp_kernel_get_max_frames(kernel) else {
+				return kAudioUnitErr_TooManyFramesToProcess
+			}
+
+			// Pull input (replaces BufferedInputBus.pullInput)
+			guard let pullInputBlock = pullInputBlock else {
+				return kAudioUnitErr_NoConnection
+			}
+
+			// Prepare input buffer list (replaces BufferedInputBus.prepareInputBufferList)
+			let byteSize = min(frameCount, maxFrames) * UInt32(MemoryLayout<Float>.size)
+			let mutableBufList = UnsafeMutableAudioBufferListPointer(mutableABL)
+			let origBufList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: originalABL))
+			mutableABL.pointee.mNumberBuffers = originalABL.pointee.mNumberBuffers
+			for i in 0..<origBufList.count {
+				mutableBufList[i].mNumberChannels = origBufList[i].mNumberChannels
+				mutableBufList[i].mData = origBufList[i].mData
+				mutableBufList[i].mDataByteSize = byteSize
+			}
+
+			var pullFlags = AudioUnitRenderActionFlags(rawValue: 0)
+			let err = pullInputBlock(&pullFlags, timestamp, frameCount, 0, mutableABL)
+			guard err == noErr else { return err }
+
+			let inABL = UnsafeMutableAudioBufferListPointer(mutableABL)
+			let outABL = UnsafeMutableAudioBufferListPointer(outputData)
+
+			// If passed null output buffer pointers, process in-place in the input buffer.
+			for i in 0..<outABL.count {
+				if outABL[i].mData == nil {
+					outABL[i].mData = inABL[i].mData
+				}
+			}
+
+			// Process with events (replaces AUProcessHelper.processWithEvents)
+			let channelCount = UInt32(inABL.count)
+			var now = AUEventSampleTime(timestamp.pointee.mSampleTime)
+			var framesRemaining = frameCount
+			var nextEvent = realtimeEventListHead
+
+			while framesRemaining > 0 {
+				if nextEvent == nil {
+					// Process remaining frames
+					let frameOffset = frameCount - framesRemaining
+					Self.callKernelProcess(kernel: kernel, inABL: inABL, outABL: outABL,
+										   channelCount: channelCount, frameOffset: frameOffset,
+										   frameCount: framesRemaining)
+					return noErr
+				}
+
+				let headEventTime = nextEvent!.pointee.head.eventSampleTime
+				let framesThisSegment = UInt32(max(0, headEventTime - now))
+
+				if framesThisSegment > 0 {
+					let frameOffset = frameCount - framesRemaining
+					Self.callKernelProcess(kernel: kernel, inABL: inABL, outABL: outABL,
+										   channelCount: channelCount, frameOffset: frameOffset,
+										   frameCount: framesThisSegment)
+					framesRemaining -= framesThisSegment
+					now += AUEventSampleTime(framesThisSegment)
+				}
+
+				// Handle all simultaneous events
+				nextEvent = Self.performAllSimultaneousEvents(kernel: kernel, now: now, event: nextEvent!)
+			}
+
+			return noErr
+		}
+	}
+
+	/// Call the Rust kernel to process a segment of audio.
+	private static func callKernelProcess(
+		kernel: DSPKernelRef,
+		inABL: UnsafeMutableAudioBufferListPointer,
+		outABL: UnsafeMutableAudioBufferListPointer,
+		channelCount: UInt32,
+		frameOffset: UInt32,
+		frameCount: UInt32
+	) {
+		let count = Int(channelCount)
+
+		// Build contiguous arrays of channel buffer pointers (optional to match C import)
+		var inputPtrs = [UnsafePointer<Float>?]()
+		inputPtrs.reserveCapacity(count)
+		var outputPtrs = [UnsafeMutablePointer<Float>?]()
+		outputPtrs.reserveCapacity(count)
+
+		for ch in 0..<count {
+			let baseIn = inABL[ch].mData!.assumingMemoryBound(to: Float.self)
+			inputPtrs.append(UnsafePointer(baseIn.advanced(by: Int(frameOffset))))
+
+			let baseOut = outABL[ch].mData!.assumingMemoryBound(to: Float.self)
+			outputPtrs.append(baseOut.advanced(by: Int(frameOffset)))
+		}
+
+		inputPtrs.withUnsafeBufferPointer { inBuf in
+			outputPtrs.withUnsafeBufferPointer { outBuf in
+				dsp_kernel_process(kernel, inBuf.baseAddress!, outBuf.baseAddress!, channelCount, frameCount)
+			}
+		}
+	}
+
+	/// Walk the event linked list, dispatching all events at the current timestamp.
+	private static func performAllSimultaneousEvents(
+		kernel: DSPKernelRef,
+		now: AUEventSampleTime,
+		event: UnsafePointer<AURenderEvent>
+	) -> UnsafePointer<AURenderEvent>? {
+		var current: UnsafePointer<AURenderEvent>? = event
+		repeat {
+			guard let evt = current else { break }
+
+			if evt.pointee.head.eventType == .parameter || evt.pointee.head.eventType == .parameterRamp {
+				let paramEvent = UnsafeRawPointer(evt).assumingMemoryBound(to: AUParameterEvent.self)
+				dsp_kernel_set_parameter(kernel, paramEvent.pointee.parameterAddress, paramEvent.pointee.value)
+			}
+
+			// Advance to next event
+			if let next = evt.pointee.head.next {
+				current = UnsafeRawPointer(next).assumingMemoryBound(to: AURenderEvent.self)
+			} else {
+				current = nil
+			}
+		} while current != nil && current!.pointee.head.eventSampleTime <= now
+		return current
+	}
+
+	// MARK: - Parameter Tree
 
 	public func setupParameterTree(_ parameterTree: AUParameterTree) {
 		self.parameterTree = parameterTree
 
-		// Set the Parameter default values before setting up the parameter callbacks
 		for param in parameterTree.allParameters {
-            kernel.setParameter(param.address, param.value)
+			dsp_kernel_set_parameter(kernel, param.address, param.value)
 		}
 
 		setupParameterCallbacks()
 	}
 
 	private func setupParameterCallbacks() {
-		// implementorValueObserver is called when a parameter changes value.
-		parameterTree?.implementorValueObserver = { [weak self] param, value -> Void in
-            self?.kernel.setParameter(param.address, value)
+		parameterTree?.implementorValueObserver = { [weak self] param, value in
+			guard let self else { return }
+			dsp_kernel_set_parameter(self.kernel, param.address, value)
 		}
 
-		// implementorValueProvider is called when the value needs to be refreshed.
 		parameterTree?.implementorValueProvider = { [weak self] param in
-            return self!.kernel.getParameter(param.address)
+			guard let self else { return 0 }
+			return dsp_kernel_get_parameter(self.kernel, param.address)
 		}
 
-		// A function to provide string representations of parameter values.
 		parameterTree?.implementorStringFromValueCallback = { param, valuePtr in
-			guard let value = valuePtr?.pointee else {
-				return "-"
-			}
+			guard let value = valuePtr?.pointee else { return "-" }
 			return NSString.localizedStringWithFormat("%.f", value) as String
 		}
 	}

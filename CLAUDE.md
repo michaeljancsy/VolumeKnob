@@ -4,20 +4,32 @@ AUv3 audio effect plugin (volume control) for macOS, iOS, and visionOS. Built wi
 
 ## Build
 
-Xcode project — no CMake or external package managers. Open `VolumeKnob.xcodeproj` or build from CLI:
+Xcode project with a Rust build phase. Open `VolumeKnob.xcodeproj` or build from CLI:
 
 ```bash
 xcodebuild -project VolumeKnob.xcodeproj -scheme VolumeKnob build
 xcodebuild -project VolumeKnob.xcodeproj -scheme VolumeKnob test   # runs unit + UI tests
 ```
 
-Requires Xcode with Swift 5.0+ and C++20 support. Deployment targets: macOS 26.2+, iOS 26.2+, visionOS 26.2+.
+### Prerequisites
+- Xcode with Swift 5.0+
+- Rust toolchain (`rustup`, `cargo`) with targets: `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`
+- `cbindgen` (`cargo install cbindgen`)
+
+Deployment targets: macOS 26.2+, iOS 26.2+, visionOS 26.2+.
+
+### Rust build
+The `VolumeKnobExtension` target has a Run Script build phase that calls `rust/build-rust.sh`. This:
+1. Builds the Rust static library (`libvolume_knob_dsp.a`) via `cargo build`
+2. Generates the C header (`rust/include/volume_knob_dsp.h`) via `cbindgen`
+
+To build/test the Rust crate standalone: `cd rust && cargo test`
 
 ## Architecture
 
-- **Swift + SwiftUI** for all UI and host app logic
-- **C++20** for the real-time DSP kernel (no ObjC — render-thread safe)
-- **Bridging header** (`VolumeKnobExtension-Bridging-Header.h`) for Swift ↔ C++ interop
+- **Swift + SwiftUI** for all UI, host app logic, buffer management, and render block
+- **Rust** for the real-time DSP kernel (pure math, no allocations — render-thread safe)
+- **C FFI** via bridging header (`VolumeKnobExtension-Bridging-Header.h`) imports `volume_knob_dsp.h`
 
 ## Project Structure
 
@@ -27,13 +39,15 @@ VolumeKnob/                  Host app — loads and tests the AU extension
   Common/Audio/              SimplePlayEngine (AVAudioEngine wrapper)
   Common/MIDI/               MIDIManager
 VolumeKnobExtension/         The AU plugin itself
-  DSP/                       VolumeKnobExtensionDSPKernel.hpp — core audio processing
-  Parameters/                Parameter addresses (.h) and specs (.swift)
+  Parameters/                Parameter addresses (Swift enum) and specs
   UI/                        SwiftUI views (ParameterSlider, MainView)
-  Common/Audio Unit/         VolumeKnobExtensionAudioUnit.swift — AUAudioUnit subclass
-  Common/DSP/                AUProcessHelper.hpp, BufferedAudioBus.hpp
+  Common/Audio Unit/         VolumeKnobExtensionAudioUnit.swift — AUAudioUnit subclass + render block
   Common/UI/                 AudioUnitViewController, ObservableAUParameter
   Common/Parameters/         ParameterSpecBase (result-builder DSL)
+rust/                        Rust DSP crate
+  volume_knob_dsp/src/       kernel.rs (DSP), lib.rs (FFI), params.rs (addresses)
+  include/                   Generated C header (volume_knob_dsp.h)
+  build-rust.sh              Xcode build phase script
 VolumeKnobTests/             Unit tests (Swift Testing)
 VolumeKnobUITests/           UI tests (XCUITest)
 ```
@@ -42,22 +56,25 @@ VolumeKnobUITests/           UI tests (XCUITest)
 
 Parameters are defined in three layers that must stay in sync:
 
-1. **C header** (`VolumeKnobExtensionParameterAddresses.h`) — `NS_ENUM` with address values
-2. **Swift spec** (`Parameters.swift`) — `ParameterSpec` with range, default, units
-3. **C++ kernel** (`VolumeKnobExtensionDSPKernel.hpp`) — `setParameter`/`getParameter` switch cases
+1. **Rust constant** (`rust/volume_knob_dsp/src/params.rs`) — `PARAM_GAIN = 0`
+2. **Swift enum** (`Parameters.swift`) — `VolumeKnobExtensionParameterAddress.gain = 0`
+3. **Swift spec** (`Parameters.swift`) — `ParameterSpec` with range, default, units
+4. **Rust kernel** (`rust/volume_knob_dsp/src/kernel.rs`) — `set_parameter`/`get_parameter` match arms
 
 Currently one parameter: `gain` (address 0, linear 0.0–1.0, default 0.25).
 
 ## DSP Conventions
 
-- The kernel class (`VolumeKnobExtensionDSPKernel`) is pure C++ — no ObjC runtime calls, safe for the real-time audio thread
-- Processing is sample-by-sample per channel in `process()`
+- The DSP kernel (`DSPKernel` in Rust) is pure computation — no allocations, no locks, no syscalls on the audio thread
+- Swift calls Rust via C FFI: `dsp_kernel_create()`, `dsp_kernel_process()`, `dsp_kernel_set_parameter()`, etc.
+- Processing is sample-by-sample per channel
 - Bypass copies input to output unchanged
-- `AUProcessHelper` handles event-driven rendering and parameter automation
+- Event processing loop (parameter automation) lives in Swift alongside the render block
 
 ## Dependencies
 
-No external dependencies. Uses only Apple frameworks: AudioToolbox, AVFoundation, CoreAudioKit, CoreMIDI, SwiftUI, Combine.
+- **Apple frameworks**: AudioToolbox, AVFoundation, CoreAudioKit, CoreMIDI, SwiftUI, Combine
+- **Rust**: no external crates (pure `std` only)
 
 ## Plugin Identity
 

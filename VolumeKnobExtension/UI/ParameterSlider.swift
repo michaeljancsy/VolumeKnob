@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AudioToolbox
 
 /// A SwiftUI Slider container which is bound to an ObservableAUParameter
 ///

@@ -5,5 +5,4 @@
 //  Created by Michael Jancsy on 2/25/26.
 //
 
-#import "VolumeKnobExtensionParameterAddresses.h"
-#import "VolumeKnobExtensionAUProcessHelper.hpp"
+#include "volume_knob_dsp.h"
