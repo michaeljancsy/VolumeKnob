@@ -102,12 +102,21 @@ public class VolumeKnobExtensionAudioUnit: AUAudioUnit, @unchecked Sendable
 
 	public override var internalRenderBlock: AUInternalRenderBlock {
 		let kernel = self.kernel!
-		let maxFrames = self._maxFrames
-		let originalABL = self.originalAudioBufferList!
-		let mutableABL = self.mutableAudioBufferList!
+
+		// Capture self via Unmanaged to avoid ARC on the audio thread.
+		// Buffer list pointers are nil until allocateRenderResources() is called,
+		// but the framework may read this property before that.
+		let unmanagedSelf = Unmanaged.passUnretained(self)
 
 		return { actionFlags, timestamp, frameCount, outputBusNumber,
 				 outputData, realtimeEventListHead, pullInputBlock in
+
+			let au = unmanagedSelf.takeUnretainedValue()
+			guard let originalABL = au.originalAudioBufferList,
+				  let mutableABL = au.mutableAudioBufferList else {
+				return kAudioUnitErr_Uninitialized
+			}
+			let maxFrames = au._maxFrames
 
 			guard frameCount <= dsp_kernel_get_max_frames(kernel) else {
 				return kAudioUnitErr_TooManyFramesToProcess
